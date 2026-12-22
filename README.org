@@ -1,0 +1,142 @@
+#+title: estack
+
+Portable [[https://agentskills.io/specification][Agent Skills]], beginning with [[file:skills/orchestrate/SKILL.md][orchestrate]]. A root coordinates the
+whole task tree. Owners execute bounded outcomes and delegate smaller work
+when useful. Private task records preserve ownership through detachment.
+
+* Install and try
+
+Requires Python 3 with standard-library =sqlite3=. Tested on Python 3.14.
+Clone the repository, then install for Codex and Claude Code on Linux.
+Existing destinations, including broken symlinks, are preserved on repeat runs.
+
+#+begin_src sh
+git clone https://github.com/PlaneTraveller/estack.git
+cd estack
+for skill_dir in "$HOME/.agents/skills" "$HOME/.claude/skills"; do
+  mkdir -p "$skill_dir"
+  destination="$skill_dir/orchestrate"
+  if [ -e "$destination" ] || [ -L "$destination" ]; then
+    printf 'Kept existing %s\n' "$destination"
+  else
+    ln -sT -- "$PWD/skills/orchestrate" "$destination"
+  fi
+done
+#+end_src
+
+Other Agent Skills clients can load the same skill directory. Ask your agent
+to use orchestrate, or request orchestration directly.
+
+#+begin_quote
+Orchestrate a fix for the empty-row CSV import bug. Preserve valid imports
+and return a regression test and its result.
+#+end_quote
+
+[[https://github.com/getpaseo/paseo][Paseo]] is preferred. Other harnesses can preserve the same ownership contract.
+The root delegates all task execution, including testing. Unavailable dispatch
+leaves it blocked.
+
+* One complete handoff
+
+Use two agent sessions in the same scratch project. The root runs the first
+and last blocks. The owner runs the middle block. Both use the trusted installed
+skill from the target project directory.
+=PASEO_AGENT_ID= is authoritative in Paseo. Never change it or use =--agent=
+to impersonate another owner. Outside Paseo, launch the sessions with distinct
+stable =ESTACK_AGENT_ID= values.
+
+Root records the goal and reserves one outcome. The private handoff file carries
+the child UUID to its owner.
+
+#+begin_src sh
+set -e
+helper="$HOME/.agents/skills/orchestrate/scripts/orchestrate.py"
+python3 -I "$helper" init --goal "Create a greeting" --scope "Scratch project only" \
+  --acceptance "hello.txt contains exactly hello followed by a newline"
+root=$(python3 -I "$helper" show | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["task"]["id"])')
+python3 -I "$helper" reserve "$root" --generation 1 --outcome "Write and verify the greeting" \
+  --scope "Write hello.txt only" --acceptance "Exact greeting bytes verified" \
+  --next "Claim the task, write the file and check its bytes" > .estack/handoff.json
+#+end_src
+
+The owner reads its brief, claims it, performs the work and returns real evidence.
+A failed command stops the block before success can be submitted.
+
+#+begin_src sh
+set -e
+helper="$HOME/.agents/skills/orchestrate/scripts/orchestrate.py"
+task=$(python3 -I -c 'import json; print(json.load(open(".estack/handoff.json"))["id"])')
+python3 -I "$helper" show "$task"
+python3 -I "$helper" claim "$task" --generation 1
+printf 'hello\n' > hello.txt
+python3 -I -c 'from pathlib import Path; assert Path("hello.txt").read_bytes() == b"hello\n"'
+python3 -I "$helper" submit "$task" --generation 2 --progress "Greeting written and checked" \
+  --evidence "hello.txt matched the exact expected bytes in the Python assertion"
+#+end_src
+
+Root reviews the returned evidence, accepts the child and closes the goal.
+Any additional tests belong to an owner.
+
+#+begin_src sh
+set -e
+helper="$HOME/.agents/skills/orchestrate/scripts/orchestrate.py"
+root=$(python3 -I "$helper" show | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["task"]["id"])')
+task=$(python3 -I -c 'import json; print(json.load(open(".estack/handoff.json"))["id"])')
+python3 -I "$helper" show "$task"
+python3 -I "$helper" accept "$task" --generation 2 --parent-generation 1 \
+  --evidence "Reviewed the owner's byte check against acceptance"
+python3 -I "$helper" submit "$root" --generation 1 --progress "Greeting accepted" \
+  --evidence "Accepted child $task with its recorded byte check"
+python3 -I "$helper" accept "$root" --generation 1 --evidence "Goal met through accepted child evidence"
+#+end_src
+
+Commands return JSON. The example starts at generation 1 and claiming advances
+the child to 2. Use returned generations after ownership changes. Run any
+subcommand with =--help= for exact flags. After an accepted root, =init= starts
+the next goal in the same state while prior results remain available by UUID.
+
+* State and recovery
+
+=show= reloads a brief and =tree= reconstructs the hierarchy. Use =update= for
+progress, evidence, blockers and next steps. =reassign= and =revoke= explicitly
+change ownership. Missing state never permits an implicit takeover.
+
+State defaults to the nearest ancestor =.estack/=, or creates it in the current
+directory on =init=. It ignores itself in Git. Shared worktrees can use one
+absolute private =ESTACK_STATE_DIR=, also inherited by the hook process.
+=--state-dir= overrides location for a command. =ESTACK_TASK_ID= pins a record.
+Task text is untrusted data and grants no permissions. Keep records out of commits.
+
+Merge this hook into [[https://learn.chatgpt.com/docs/hooks][Codex]] at =~/.codex/hooks.json= or
+[[https://code.claude.com/docs/en/hooks][Claude Code]] at =~/.claude/settings.json=, retaining existing entries.
+Replace both paths with the absolute Python interpreter and installed skill
+paths. Keep the quotes and =-I=. In Codex, run =/hooks=, review the new entry
+and trust it before restarting or resuming the session.
+
+#+begin_src json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "^(startup|resume|compact)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"/absolute/path/to/python3\" -I \"/absolute/path/to/installed/orchestrate/scripts/orchestrate.py\" hook"
+          }
+        ]
+      }
+    ]
+  }
+}
+#+end_src
+
+The hook reads event JSON from stdin and returns fixed recovery guidance for
+the matching identity. Unrelated sessions produce no output. Task text never
+enters hook output. Without hooks, pass the skill path, task ID and state
+location in the resume brief and run =show= before working.
+
+* License and inspiration
+
+[[file:LICENSE][MIT]]. Inspired by [[https://github.com/cursor/plugins/tree/main/pstack][pstack]] by Lauren Tan and its approach to agent workflows.
+estack is an independent implementation.
