@@ -354,7 +354,9 @@ def brief(db, row):
 
 def hook(args):
     try:
-        payload = json.load(sys.stdin)
+        raw = sys.stdin.buffer.read()
+        empty_claude_start = args.claude_session_start and len(raw) == 0
+        payload = {"hook_event_name": "SessionStart"} if empty_claude_start else json.loads(raw)
     except (OSError, ValueError):
         return
     if not isinstance(payload, dict) or payload.get("hook_event_name") != "SessionStart":
@@ -379,6 +381,9 @@ def hook(args):
             if len(rows) != 1:
                 raise StateError("no matching assignment")
             row = rows[0]
+            if empty_claude_start and row["owner"] != agent and not db.execute(
+                    "SELECT 1 FROM assignments WHERE task = ? AND owner = ?", (row["id"], agent)).fetchone():
+                return
             if not pinned:
                 if row["status"] == "accepted":
                     return
@@ -419,7 +424,7 @@ def hook(args):
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "SessionStart", "additionalContext": message}}))
     except (OSError, ValueError, TypeError, StateError, sqlite3.Error):
-        if os.environ.get("ESTACK_TASK_ID"):
+        if os.environ.get("ESTACK_TASK_ID") and not empty_claude_start:
             print(json.dumps({"hookSpecificOutput": {
                 "hookEventName": "SessionStart", "additionalContext":
                 "The pinned estack assignment could not be recovered. Stop task work and contact "
@@ -439,7 +444,9 @@ def parser():
     for name in ("show", "tree"):
         read = commands.add_parser(name, help="recover a task brief" if name == "show" else "inspect a task subtree")
         read.add_argument("task", nargs="?")
-    commands.add_parser("hook", help="read a SessionStart event and recover only this agent's assignment")
+    hook_command = commands.add_parser("hook", help="read a SessionStart event and recover only this agent's assignment")
+    hook_command.add_argument("--claude-session-start", action="store_true",
+                              help="only for Claude SessionStart registration, accept exactly empty stdin")
     for name in ("reserve", "claim", "update", "submit", "accept", "reassign", "revoke"):
         command = commands.add_parser(name)
         command.add_argument("task")

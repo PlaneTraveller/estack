@@ -131,6 +131,13 @@ and trust it before restarting or resuming the session.
 }
 #+end_src
 
+For Claude Code that sends no stdin to SessionStart hooks, observed in 2.1.177,
+keep the JSON entry above and append =--claude-session-start= to its command,
+ending in =hook --claude-session-start=. Register this form only for Claude
+SessionStart. For empty input it uses the hook process's actual working
+directory and known =PASEO_AGENT_ID= or =ESTACK_AGENT_ID=. Keep the ordinary
+command above for Codex.
+
 The hook reads event JSON from stdin and returns fixed recovery guidance for
 the matching identity. Unrelated sessions produce no output. Task text never
 enters hook output. Without hooks, pass the skill path, task ID and state

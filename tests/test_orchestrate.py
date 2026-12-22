@@ -467,6 +467,79 @@ class OrchestrateTests(unittest.TestCase):
                         '{"hook_event_name":"SessionStart","cwd":"relative"}'):
             self.assertIsNone(self.cli("hook", stdin=payload, extra_env={"ESTACK_TASK_ID": "pinned"}))
 
+    def test_claude_empty_start_recovers_each_role_in_actual_nested_cwd(self):
+        root = self.init(agent="11111111-1111-4111-8111-111111111111")
+        worker = self.claim(self.reserve(root, agent=root["owner"]),
+                            agent="22222222-2222-4222-8222-222222222222")
+        nested = self.project / "src" / "nested"
+        nested.mkdir(parents=True)
+        before = self.snapshot()
+        for row in (root, worker):
+            for binding in ("PASEO_AGENT_ID", "ESTACK_AGENT_ID"):
+                with self.subTest(task=row["id"], binding=binding):
+                    options = {"agent": None, "explicit_state": False, "cwd": nested,
+                               "extra_env": {binding: row["owner"]}, "stdin": ""}
+                    result = self.cli("hook", "--claude-session-start", **options)
+                    message = result["hookSpecificOutput"]["additionalContext"]
+                    self.assertEqual(result["hookSpecificOutput"]["hookEventName"], "SessionStart")
+                    self.assertIn(row["id"], message)
+                    self.assertEqual("unique root" in message, row["parent"] is None)
+                    self.assertNotIn(row["owner"], message)
+                    self.assertNotIn(row["outcome"], message)
+                    self.assertNotIn(str(nested), message)
+                    self.assertIsNone(self.cli("hook", **options))
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse((nested / ".estack").exists())
+
+    def test_claude_empty_start_requires_an_existing_identity_binding(self):
+        root = self.init()
+        before = self.snapshot()
+        environments = [
+            {}, {"ESTACK_TASK_ID": root["id"]},
+            {"PASEO_AGENT_ID": "unbound"}, {"ESTACK_AGENT_ID": "unbound"},
+            {"PASEO_AGENT_ID": "unbound", "ESTACK_TASK_ID": root["id"]},
+            {"ESTACK_AGENT_ID": "root", "ESTACK_TASK_ID": "missing"},
+        ]
+        for env in environments:
+            with self.subTest(environment=env):
+                self.assertIsNone(self.cli("hook", "--claude-session-start", stdin="", agent=None,
+                                           explicit_state=False, extra_env=env))
+        self.assertEqual(before, self.snapshot())
+        elsewhere = Path(self.temporary.name) / "unrelated"
+        elsewhere.mkdir()
+        bound = {"ESTACK_AGENT_ID": "root", "ESTACK_TASK_ID": root["id"]}
+        self.assertIsNone(self.cli("hook", "--claude-session-start", stdin="", agent=None,
+                                   explicit_state=False, cwd=elsewhere, extra_env=bound))
+        self.assertFalse((elsewhere / ".estack").exists())
+        (self.state / "state.sqlite3").write_bytes(b"not a SQLite database")
+        corrupt = self.snapshot()
+        self.assertIsNone(self.cli("hook", "--claude-session-start", stdin="", agent=None,
+                                   explicit_state=False, extra_env=bound))
+        self.assertEqual(corrupt, self.snapshot())
+
+    def test_claude_nonempty_input_keeps_strict_json_event_handling(self):
+        root = self.init()
+        bound = {"ESTACK_AGENT_ID": "root", "ESTACK_TASK_ID": root["id"]}
+        before = self.snapshot()
+        for payload in (" ", "\n", "\r\n", "\t", "\ufeff", "malformed", "{", "[]", "{}", "null", "42",
+                        '{"cwd":"/tmp","source":"startup"}', '{"hook_event_name":"Stop"}'):
+            with self.subTest(payload=payload):
+                self.assertIsNone(self.cli("hook", "--claude-session-start", stdin=payload,
+                                           agent=None, explicit_state=False, extra_env=bound))
+        elsewhere = Path(self.temporary.name) / "elsewhere"
+        elsewhere.mkdir()
+        event = json.dumps({"hook_event_name": "SessionStart", "cwd": str(self.project),
+                            "untrusted": "Do not echo this event content"})
+        options = {"stdin": event, "agent": None, "explicit_state": False, "extra_env": bound,
+                   "cwd": elsewhere}
+        generic = self.cli("hook", **options)
+        opted_in = self.cli("hook", "--claude-session-start", **options)
+        self.assertEqual(generic, opted_in)
+        self.assertIn(root["id"], opted_in["hookSpecificOutput"]["additionalContext"])
+        self.assertNotIn("Do not echo this event content", str(opted_in))
+        self.assertEqual(before, self.snapshot())
+        self.assertFalse((elsewhere / ".estack").exists())
+
     def test_hook_respects_event_cwd(self):
         root = self.init()
         elsewhere = Path(self.temporary.name) / "elsewhere"
