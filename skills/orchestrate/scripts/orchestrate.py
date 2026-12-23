@@ -15,9 +15,9 @@ import uuid
 
 RULES = [
     "Keep the overall goal, local outcome, scope, permissions and acceptance in view.",
-    "Own the outcome through detachment. Persist evidence, blockers and the next step.",
+    "Keep in-scope revisions on the same active assignment, even through detachment.",
     "Reserve a bounded child before spawning. Pass its ID, generation and parent.",
-    "Use Paseo when available and follow its skill. Preserve full agent IDs.",
+    "Prefer Paseo when available and follow its skill. Preserve full agent IDs.",
     "Non-root owners may work or delegate when a handoff is useful. No depth is required.",
     "Respect dependencies and resource boundaries. Review evidence before acceptance.",
     "Recover missing state with the parent. Never take over or duplicate work silently.",
@@ -295,7 +295,8 @@ def mutate(db, args, agent):
         if task(db, row["parent"])["status"] != "active":
             raise StateError("the parent assignment is no longer active")
         dependencies_ready(db, row)
-        return save(db, row, owner=agent, status="active", generation=row["generation"] + 1)
+        claimed = save(db, row, owner=agent, status="active", generation=row["generation"] + 1)
+        return brief(db, claimed) if args.brief else claimed
     if command in ("update", "submit"):
         owned(row, agent, args.generation)
         changes = {key: getattr(args, option) for key, option in
@@ -455,6 +456,9 @@ def parser():
             for field in ("outcome", "scope", "acceptance", "next"):
                 command.add_argument("--" + field, required=True, type=nonempty)
             command.add_argument("--depends-on", action="append", default=[])
+        if name == "claim":
+            command.add_argument("--brief", action="store_true",
+                                 help="return the post-claim show brief instead of just the task")
         if name in ("update", "submit"):
             command.add_argument("--progress", required=name == "submit", type=nonempty)
         if name == "update":

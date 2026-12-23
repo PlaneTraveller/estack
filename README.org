@@ -36,64 +36,83 @@ and return a regression test and its result.
 The root delegates all task execution, including testing. Unavailable dispatch
 leaves it blocked.
 
-* One complete handoff
+* Three drafts, one claim
 
-Use two agent sessions in the same scratch project. The root runs the first
-and last blocks. The owner runs the middle block. Both use the trusted installed
-skill from the target project directory.
+Use two sessions in the same fresh scratch project. Keep both shells open.
 =PASEO_AGENT_ID= is authoritative in Paseo. Never change it or use =--agent=
 to impersonate another owner. Outside Paseo, launch the sessions with distinct
 stable =ESTACK_AGENT_ID= values.
 
-Root records the goal and reserves one outcome. The private handoff file carries
-the child UUID to its owner.
+Run this setup in both sessions using the trusted installed helper.
 
 #+begin_src sh
 set -e
-helper="$HOME/.agents/skills/orchestrate/scripts/orchestrate.py"
-python3 -I "$helper" init --goal "Create a greeting" --scope "Scratch project only" \
-  --acceptance "hello.txt contains exactly hello followed by a newline"
-root=$(python3 -I "$helper" show | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["task"]["id"])')
-python3 -I "$helper" reserve "$root" --generation 1 --outcome "Write and verify the greeting" \
-  --scope "Write hello.txt only" --acceptance "Exact greeting bytes verified" \
-  --next "Claim the task, write the file and check its bytes" > .estack/handoff.json
+estack() { python3 -I "$HOME/.agents/skills/orchestrate/scripts/orchestrate.py" "$@"; }
+task_id() { python3 -I -c 'import json,sys; print(json.load(sys.stdin)["id"])'; }
 #+end_src
 
-The owner reads its brief, claims it, performs the work and returns real evidence.
-A failed command stops the block before success can be submitted.
+Root keeps the ID returned by =init= and reserves the whole outcome. Send
+the owner the goal, boundaries, parent ID and reservation details through
+the trusted dispatch channel. The private file carries the reservation here.
 
 #+begin_src sh
-set -e
-helper="$HOME/.agents/skills/orchestrate/scripts/orchestrate.py"
-task=$(python3 -I -c 'import json; print(json.load(open(".estack/handoff.json"))["id"])')
-python3 -I "$helper" show "$task"
-python3 -I "$helper" claim "$task" --generation 1
-printf 'hello\n' > hello.txt
-python3 -I -c 'from pathlib import Path; assert Path("hello.txt").read_bytes() == b"hello\n"'
-python3 -I "$helper" submit "$task" --generation 2 --progress "Greeting written and checked" \
-  --evidence "hello.txt matched the exact expected bytes in the Python assertion"
+root=$(estack init --goal "Refine a greeting" --scope "Scratch project only" \
+  --acceptance "One line matching the agreed greeting" | task_id)
+estack reserve "$root" --generation 1 --outcome "Draft, revise and verify the greeting" \
+  --scope "Write hello.txt only" --acceptance "Check agreed wording and trailing newline" \
+  --next "Share a provisional greeting for feedback" > .estack/handoff.json
 #+end_src
 
-Root reviews the returned evidence, accepts the child and closes the goal.
-Any additional tests belong to an owner.
+Owner claims once. =--brief= returns the same JSON as =show= after the claim,
+including the new generation in =task.generation=. Plain =claim= still returns
+just the task. Check task, parent, identity, active status, scope and dependencies
+against the dispatch before working. This fresh reservation goes from 1 to 2.
 
 #+begin_src sh
-set -e
-helper="$HOME/.agents/skills/orchestrate/scripts/orchestrate.py"
-root=$(python3 -I "$helper" show | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["task"]["id"])')
-task=$(python3 -I -c 'import json; print(json.load(open(".estack/handoff.json"))["id"])')
-python3 -I "$helper" show "$task"
-python3 -I "$helper" accept "$task" --generation 2 --parent-generation 1 \
-  --evidence "Reviewed the owner's byte check against acceptance"
-python3 -I "$helper" submit "$root" --generation 1 --progress "Greeting accepted" \
+task=$(task_id < .estack/handoff.json)
+estack claim "$task" --generation 1 --brief
+#+end_src
+
+Owner sends the safe preview to the parent for immediate relay as provisional.
+Keep the claim for the agreed feedback pause. An =update= records where to
+resume. It does not deliver the message or submit the work.
+
+#+begin_src sh
+printf 'Hello\n' > hello.txt
+estack update "$task" --generation 2 --progress "Provisional greeting in hello.txt" \
+  --next "Apply wording feedback and verify the final line"
+#+end_src
+
+Parent routes both edits to the same owner. First add the audience, then
+add an exclamation mark. Share the second preview directly. With context
+intact, neither edit needs another coordination command. After an interruption,
+reload the skill and run =estack show= to recover the active task and generation.
+
+#+begin_src sh
+printf 'Hello, team\n' > hello.txt
+# Relay the provisional second draft and apply the last edit.
+printf 'Hello, team!\n' > hello.txt
+python3 -I -c 'from pathlib import Path; assert Path("hello.txt").read_bytes() == b"Hello, team!\n"'
+estack submit "$task" --generation 2 --progress "Final greeting in hello.txt" \
+  --evidence "Python byte check passed for Hello, team! with one trailing newline"
+#+end_src
+
+Owner sends the submission result to root. Root reviews that evidence against
+the agreed wording and closes both records. Delegate any missing checks.
+
+#+begin_src sh
+task=$(task_id < .estack/handoff.json)
+estack accept "$task" --generation 2 --parent-generation 1 \
+  --evidence "Reviewed exact wording and newline check against feedback"
+estack submit "$root" --generation 1 --progress "Greeting accepted" \
   --evidence "Accepted child $task with its recorded byte check"
-python3 -I "$helper" accept "$root" --generation 1 --evidence "Goal met through accepted child evidence"
+estack accept "$root" --generation 1 --evidence "Goal met through accepted child evidence"
 #+end_src
 
-Commands return JSON. The example starts at generation 1 and claiming advances
-the child to 2. Use returned generations after ownership changes. Run any
-subcommand with =--help= for exact flags. After an accepted root, =init= starts
-the next goal in the same state while prior results remain available by UUID.
+That is eight helper calls including one preview checkpoint and final review,
+or nine with one recovery. Use returned generations after ownership changes.
+Accepted tasks stay closed. For a new goal after root acceptance, =init=
+preserves prior results by UUID. Run any subcommand with =--help= for flags.
 
 * State and recovery
 

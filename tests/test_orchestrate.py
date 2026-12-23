@@ -1,5 +1,6 @@
 """Exercise the public CLI in isolated projects and independent processes."""
 
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -63,9 +64,11 @@ class OrchestrateTests(unittest.TestCase):
             arguments += ["--depends-on", dependency]
         return self.cli(*arguments, agent=agent, **options)
 
-    def claim(self, row, agent="worker", **options):
-        return self.cli("claim", row["id"], "--generation", str(row["generation"]),
-                        agent=agent, **options)
+    def claim(self, row, agent="worker", brief=False, **options):
+        arguments = ["claim", row["id"], "--generation", str(row["generation"])]
+        if brief:
+            arguments.append("--brief")
+        return self.cli(*arguments, agent=agent, **options)
 
     def update(self, row, agent="worker", **options):
         return self.cli("update", row["id"], "--generation", str(row["generation"]),
@@ -148,6 +151,44 @@ class OrchestrateTests(unittest.TestCase):
         tree = self.cli("tree")
         self.assertEqual({row["id"] for row in tree["tasks"]}, {root["id"], child["id"]})
 
+    def test_one_claim_through_previews_interruption_and_review(self):
+        root = self.init()
+        reserved = self.reserve(root)
+        brief = self.claim(reserved, brief=True)
+        self.assertEqual(brief["parent"], root)
+        child = brief["task"]
+        self.assertEqual((child["id"], child["owner"], child["generation"], child["status"]),
+                         (reserved["id"], "worker", 2, "active"))
+        for draft in (1, 2):
+            preview = self.cli("update", child["id"], "--generation", str(child["generation"]),
+                               "--progress", f"Provisional draft-{draft}.txt",
+                               "--next", f"Apply feedback for draft {draft + 1}", agent="worker")
+            self.assertEqual(preview["status"], "active")
+            self.assertEqual(preview["evidence"], [])
+        recovered = self.cli("show", agent="worker")["task"]
+        self.assertEqual(recovered, preview)
+        self.assertEqual(recovered["next_step"], "Apply feedback for draft 3")
+        self.assertEqual(recovered["generation"], child["generation"])
+        self.update(recovered, agent="other", expected=1)
+        self.accept(recovered, root, expected=1)
+        final = self.cli("submit", recovered["id"], "--generation", str(recovered["generation"]),
+                         "--progress", "Final draft-3.txt", "--evidence", "Checked draft 3",
+                         agent="worker")
+        accepted = self.accept(final, root)
+        self.assertEqual([item["by"] for item in accepted["evidence"]], ["worker", "root"])
+        closed = self.accept(self.submit(root, agent="root"))
+        self.assertCountEqual(self.cli("tree")["tasks"], [closed, accepted])
+        self.assertEqual((closed["status"], accepted["status"]), ("accepted", "accepted"))
+
+    def test_claim_brief_rolls_back_if_brief_cannot_be_read(self):
+        root = self.init()
+        reserved = self.reserve(root)
+        with closing(sqlite3.connect(self.state / "state.sqlite3")) as db, db:
+            db.execute("""CREATE TRIGGER break_brief AFTER UPDATE OF owner ON tasks
+                          BEGIN UPDATE tasks SET evidence = 'invalid' WHERE id = NEW.parent; END""")
+        self.claim(reserved, brief=True, expected=1)
+        self.assertEqual(self.cli("show", reserved["id"])["task"], reserved)
+
     def test_parallel_claims_have_exactly_one_winner(self):
         root = self.init()
         reserved = self.reserve(root)
@@ -171,6 +212,7 @@ class OrchestrateTests(unittest.TestCase):
         root = self.init()
         reserved = self.reserve(root)
         self.assertIn("root", self.claim(reserved, agent="root", expected=1)["error"])
+        self.assertIn("root", self.claim(reserved, agent="root", brief=True, expected=1)["error"])
         self.assertIn("root", self.reassign(reserved, root, to="root", expected=1)["error"])
         self.submit(root, agent="root", expected=1)
 
@@ -321,8 +363,12 @@ class OrchestrateTests(unittest.TestCase):
         self.reassign(later, root, expected=1)
         first = self.submit(first, agent="first")
         self.claim(later, expected=1)
-        self.accept(first, root)
-        self.claim(later)
+        self.assertIn("dependencies", self.claim(later, brief=True, expected=1)["error"])
+        accepted = self.accept(first, root)
+        brief = self.claim(later, brief=True)
+        self.assertEqual(brief["dependencies"], [accepted])
+        self.assertEqual(brief, self.cli("show", agent="worker"))
+        self.assertIn("stale", self.claim(later, brief=True, agent="other", expected=1)["error"])
 
     def test_dependency_cycles_through_parent_completion_are_rejected(self):
         root = self.init()
