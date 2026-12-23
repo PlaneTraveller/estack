@@ -1,5 +1,6 @@
 """Exercise the public CLI in isolated projects and independent processes."""
 
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -364,7 +365,7 @@ class OrchestrateTests(unittest.TestCase):
         processes = [self.process(*arguments, agent=f"new-root-{i}") for i in range(6)]
         results = [(p, *p.communicate(timeout=20)) for p in processes]
         self.assertEqual(sum(p.returncode == 0 for p, out, err in results), 1)
-        with sqlite3.connect(self.state / "state.sqlite3") as db:
+        with closing(sqlite3.connect(self.state / "state.sqlite3")) as db, db:
             self.assertEqual(db.execute("SELECT count(*) FROM tasks WHERE parent IS NULL").fetchone()[0], 2)
             self.assertEqual(db.execute("SELECT count(*) FROM tasks WHERE parent IS NULL AND status = 'active'").fetchone()[0], 1)
 
@@ -389,12 +390,12 @@ class OrchestrateTests(unittest.TestCase):
     def test_incomplete_assignment_schema_is_rejected_before_mutation(self):
         root = self.init()
         reserved = self.reserve(root)
-        with sqlite3.connect(self.state / "state.sqlite3") as db:
+        with closing(sqlite3.connect(self.state / "state.sqlite3")) as db, db:
             db.execute("DROP TABLE assignments")
         for missing in ("table", "columns"):
             with self.subTest(missing=missing):
                 if missing == "columns":
-                    with sqlite3.connect(self.state / "state.sqlite3") as db:
+                    with closing(sqlite3.connect(self.state / "state.sqlite3")) as db, db:
                         db.execute("CREATE TABLE assignments (task TEXT)")
                 before = self.snapshot()
                 results = [self.init(expected=1), self.reserve(root, expected=1),
@@ -406,7 +407,7 @@ class OrchestrateTests(unittest.TestCase):
                 pinned = self.hook(agent="root", extra_env={"ESTACK_TASK_ID": root["id"]})
                 self.assertIn("Stop task work", pinned["hookSpecificOutput"]["additionalContext"])
                 self.assertEqual(self.snapshot(), before)
-                with sqlite3.connect(self.state / "state.sqlite3") as db:
+                with closing(sqlite3.connect(self.state / "state.sqlite3")) as db, db:
                     self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
 
     def test_current_paseo_identity_is_authoritative(self):
@@ -441,7 +442,7 @@ class OrchestrateTests(unittest.TestCase):
         reserved = self.cli("reserve", root["id"], "--generation", "1", "--outcome", malicious,
                             "--scope", malicious, "--acceptance", malicious, "--next", malicious)
         child = self.claim(reserved)
-        with sqlite3.connect(self.state / "state.sqlite3") as db:
+        with closing(sqlite3.connect(self.state / "state.sqlite3")) as db, db:
             db.execute("UPDATE tasks SET evidence = 'invalid json', dependencies = 'invalid json' WHERE id = ?",
                        (child["id"],))
         before = self.snapshot()
@@ -632,7 +633,7 @@ class OrchestrateTests(unittest.TestCase):
 
     def test_hook_never_prints_a_non_uuid_task_identifier(self):
         root = self.init()
-        with sqlite3.connect(self.state / "state.sqlite3") as db:
+        with closing(sqlite3.connect(self.state / "state.sqlite3")) as db, db:
             db.execute("UPDATE tasks SET id = 'malicious instruction' WHERE id = ?", (root["id"],))
         self.assertIsNone(self.hook(agent="root"))
 

@@ -2,14 +2,17 @@
 """Durable task ownership and recovery using only the Python standard library."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import sqlite3
 import sys
+import unicodedata
 import uuid
 
 
@@ -66,6 +69,275 @@ class StateError(Exception):
     pass
 
 
+PALETTE = {"root": "🟣", "implementation": "🔵", "verification": "🟢",
+           "investigation": "🟡", "general": "⚪"}
+EXTRA_COLORS = {"🔴", "🟠", "🟤", "⚫"}
+ROSTER_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS roster.project (id TEXT PRIMARY KEY, emoji TEXT NOT NULL)",
+    """CREATE TABLE IF NOT EXISTS roster.roles (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, family TEXT NOT NULL,
+        purpose TEXT NOT NULL, color TEXT NOT NULL,
+        name_key TEXT NOT NULL UNIQUE, purpose_key TEXT NOT NULL UNIQUE)""",
+)
+
+
+def utf16(value):
+    return len(value.encode("utf-16-le")) // 2
+
+
+def display_text(value, field, limit):
+    if (not isinstance(value, str) or not value.strip()
+            or any(unicodedata.category(c).startswith("C") and c != "\u200d" for c in value)
+            or any(c in "\u2028\u2029" for c in value) or utf16(value) > limit):
+        raise StateError(f"{field} must be nonempty display text of at most {limit} UTF-16 units")
+    return value.strip()
+
+
+def text_key(value):
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def project_emoji(value):
+    display_text(value, "project emoji", 16)
+    regional = lambda c: 0x1F1E6 <= ord(c) <= 0x1F1FF
+    if len(value) == 2 and all(regional(c) for c in value):
+        return value
+    if re.fullmatch(r"[0-9#*]\ufe0f?\u20e3", value):
+        return value
+    for part in value.split("\u200d"):
+        if (not part or not (0x1F000 <= ord(part[0]) <= 0x1FAFF
+                            or 0x2190 <= ord(part[0]) <= 0x2BFF
+                            or part[0] in "©®™")
+                or regional(part[0])
+                or any(c != "\ufe0f" and not 0x1F3FB <= ord(c) <= 0x1F3FF for c in part[1:])):
+            raise StateError("provide one project emoji, not text or a list of emoji")
+    return value
+
+
+def roster_path(args, project_id):
+    if not isinstance(project_id, str) or not re.fullmatch(r"[a-f0-9]{64}", project_id):
+        raise StateError("invalid project identity; recover the roster binding")
+    base = args.roster_dir or os.environ.get("ESTACK_ROSTER_DIR")
+    if not base:
+        base = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "estack/projects"
+    path = Path(base).expanduser().resolve() / project_id / "roster.sqlite3"
+    if path.resolve() != path or path.is_symlink() or path.parent.is_symlink():
+        raise StateError("project roster must not redirect through a symlink")
+    return path
+
+
+def project_location(args):
+    explicit = args.project or os.environ.get("ESTACK_PROJECT")
+    if explicit:
+        key = "named:" + display_text(explicit, "project key", 240)
+    else:
+        start = Path.cwd().resolve()
+        key = "path:" + str(start)
+        for directory in (start, *start.parents):
+            marker = directory / ".git"
+            if marker.is_dir():
+                common = marker.resolve()
+            elif marker.is_file():
+                reference = marker.read_text(encoding="utf-8").strip()
+                if not reference.startswith("gitdir: "):
+                    raise StateError("invalid Git directory marker; choose --project explicitly")
+                common = (directory / reference[8:]).resolve()
+            else:
+                continue
+            shared = common / "commondir"
+            if shared.is_file():
+                common = (common / shared.read_text(encoding="utf-8").strip()).resolve()
+            key = "git:" + str(common)
+            break
+    project_id = hashlib.sha256(key.encode("utf-8")).hexdigest()
+    return project_id, roster_path(args, project_id)
+
+
+def roster_binding(args, inherited=None):
+    if inherited is None:
+        return project_location(args)
+    project_id = inherited["project"]["id"]
+    path = roster_path(args, project_id)
+    if str(path) != inherited["roster_path"]:
+        raise StateError("roster binding differs; supply the original --roster-dir or ESTACK_ROSTER_DIR")
+    if args.project or os.environ.get("ESTACK_PROJECT"):
+        if project_location(args)[0] != project_id:
+            raise StateError("project conflicts with the task's inherited roster binding")
+    return project_id, path
+
+
+def has_presentations(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'presentations'").fetchone()
+
+
+def project_binding(db):
+    if has_presentations(db):
+        saved = db.execute("""SELECT p.data FROM presentations p JOIN tasks t ON t.id = p.task
+            WHERE t.parent IS NULL ORDER BY t.rowid DESC LIMIT 1""").fetchone()
+        if saved:
+            return json.loads(saved[0])
+    return None
+
+
+def store_presentation(db, row, value):
+    db.execute("""CREATE TABLE IF NOT EXISTS presentations (
+        task TEXT PRIMARY KEY REFERENCES tasks(id), data TEXT NOT NULL)""")
+    db.execute("INSERT OR REPLACE INTO presentations VALUES (?, ?)",
+               (row["id"], json.dumps(value, ensure_ascii=False)))
+    return task(db, row["id"])
+
+
+def discover_roster(args, directory):
+    inherited = None
+    if (directory / "state.sqlite3").is_file():
+        with database(directory) as db:
+            inherited = project_binding(db)
+    project_id, path = roster_binding(args, inherited)
+    result = {"project": {"id": project_id, "emoji": None}, "roles": [], "path": str(path)}
+    if not path.exists() or path.stat().st_size == 0:
+        return result
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        project = db.execute("SELECT id, emoji FROM project").fetchone()
+        if project is None or project["id"] != project_id:
+            raise StateError("roster project binding is missing or inconsistent")
+        result["project"] = dict(project)
+        result["roles"] = [dict(row) for row in db.execute(
+            "SELECT id, name, family, purpose, color FROM roles ORDER BY rowid")]
+    return result
+
+
+def attach_roster(db, args, inherited=None):
+    if not (args.role or args.role_name):
+        return
+    _, path = roster_binding(args, inherited)
+    if not path.exists():
+        if inherited is not None or args.role or not getattr(args, "emoji", None):
+            raise StateError("roster is missing; a fresh root must choose --emoji and a new role")
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+        except FileExistsError:
+            pass
+    db.execute("ATTACH DATABASE ? AS roster", (str(path),))
+
+
+def select_presentation(db, args, row, inherited=None):
+    choosing = args.role is not None or args.role_name is not None
+    if not choosing:
+        if any(getattr(args, name, None) is not None for name in
+               ("emoji", "family", "purpose", "color", "assignment")):
+            raise StateError("choose --role or --role-name when assigning presentation")
+        return row
+    if args.role and any(getattr(args, name, None) is not None for name in ("family", "purpose", "color")):
+        raise StateError("reuse --role alone; its name, purpose, family and color are stable")
+    project_id, path = roster_binding(args, inherited)
+    emoji = getattr(args, "emoji", None)
+    if emoji is not None:
+        project_emoji(emoji)
+    if args.role_name:
+        name = display_text(args.role_name, "role name", 24)
+        purpose = display_text(args.purpose, "role purpose", 160)
+        family = args.family
+        if not isinstance(family, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", family):
+            raise StateError("role family must be a lowercase name of at most 32 characters")
+        color = args.color or PALETTE.get(family)
+        if ((family in PALETTE and color != PALETTE[family])
+                or (family not in PALETTE and color not in EXTRA_COLORS)):
+            raise StateError("use the fixed family color, or a supplementary circle for a novel family")
+        if (row["parent"] is None) != (family == "root"):
+            raise StateError("only the true root uses the root family; its presentation must use root")
+    assignment = display_text(args.assignment or row["outcome"][:120], "assignment", 240)
+    attached = {item[1]: item[2] for item in db.execute("PRAGMA database_list")}
+    if attached.get("roster") != str(path):
+        raise StateError("roster binding changed during acquisition; recover before retrying")
+    for statement in ROSTER_SCHEMA:
+        db.execute(statement)
+    project = db.execute("SELECT id, emoji FROM roster.project").fetchone()
+    if project is None:
+        if inherited is not None or row["parent"] is not None or not emoji:
+            raise StateError("only a fresh root may choose a project's emoji")
+        db.execute("INSERT INTO roster.project VALUES (?, ?)", (project_id, emoji))
+        project = {"id": project_id, "emoji": emoji}
+    if project["id"] != project_id or (emoji is not None and emoji != project["emoji"]):
+        raise StateError("project identity and emoji are persistent; recover the existing roster")
+    if args.role:
+        role = db.execute("SELECT * FROM roster.roles WHERE id = ?", (args.role,)).fetchone()
+        if role is None:
+            raise StateError("role is missing; inspect roster before choosing a role")
+    else:
+        role = db.execute("SELECT * FROM roster.roles WHERE purpose_key = ?", (text_key(purpose),)).fetchone()
+        if role is not None:
+            if role["family"] != family or role["color"] != color:
+                raise StateError("this purpose already has a different family or color")
+        else:
+            if db.execute("SELECT 1 FROM roster.roles WHERE name_key = ?", (text_key(name),)).fetchone():
+                raise StateError("this role name already describes a different purpose")
+            role = {"id": str(uuid.uuid4()), "name": name, "family": family,
+                    "purpose": purpose, "color": color}
+            db.execute("INSERT INTO roster.roles VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       (*role.values(), text_key(name), text_key(purpose)))
+    role = {key: role[key] for key in ("id", "name", "family", "purpose", "color")}
+    value = {"project": dict(project), "role": role, "assignment": assignment, "roster_path": str(path)}
+    presentation_title(row, value)
+    return store_presentation(db, row, value)
+
+
+def presentation_title(row, value):
+    role = value["role"]
+    family, color = role["family"], role["color"]
+    if not isinstance(family, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", family):
+        raise StateError("invalid responsibility family")
+    if (row["parent"] is None) != (family == "root"):
+        raise StateError("only the true root uses the root family; its presentation must use root")
+    if (family in PALETTE and color != PALETTE[family]) or (family not in PALETTE and color not in EXTRA_COLORS):
+        raise StateError("invalid responsibility color")
+    prefix = (project_emoji(value["project"]["emoji"]) + " " + color + " " +
+              display_text(role["name"], "role name", 24) + " · ")
+    assignment = display_text(value["assignment"], "assignment", 240)
+    if utf16(prefix + assignment) <= 60:
+        return prefix + assignment
+    while utf16(prefix + assignment + "…") > 60:
+        assignment = assignment[:-1]
+    while assignment and (unicodedata.combining(assignment[-1]) or assignment[-1] in "\u200d\ufe0f"):
+        assignment = assignment[:-1]
+    return prefix + assignment.rstrip() + "…"
+
+
+def presentation_plan(db, row, current_name):
+    value = row.get("presentation")
+    if value is None:
+        raise StateError("task has no presentation; existing tasks are not enrolled automatically")
+    title = presentation_title(row, value)
+    labels = {"estack.project": value["project"]["id"], "estack.role": value["role"]["id"],
+              "estack.family": value["role"]["family"], "estack.run": root(db, row)["id"],
+              "estack.task": row["id"]}
+    for key in ("estack.project", "estack.role", "estack.run", "estack.task"):
+        pattern = r"[a-f0-9]{64}" if key == "estack.project" else r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
+        if not isinstance(labels[key], str) or not re.fullmatch(pattern, labels[key]):
+            raise StateError("invalid presentation identifier; recover the task binding")
+    acknowledged = value
+    previous = None
+    if row["parent"] is None and row["generation"] == 1 and "applied_title" not in value:
+        earlier = db.execute("""SELECT id FROM tasks WHERE parent IS NULL
+            AND rowid < (SELECT rowid FROM tasks WHERE id = ?) ORDER BY rowid DESC LIMIT 1""",
+            (row["id"],)).fetchone()
+        if earlier:
+            previous = task(db, earlier[0])
+            candidate = previous.get("presentation", {})
+            if (previous["status"] == "accepted" and previous["owner"] == row["owner"]
+                    and candidate.get("project") == value["project"]):
+                acknowledged = candidate
+    acknowledged_generation = previous["generation"] if acknowledged is not value else row["generation"]
+    managed = (acknowledged.get("applied_by") == row["owner"]
+               and acknowledged.get("applied_generation") == acknowledged_generation)
+    rename = (current_name is not None and current_name != title and
+              (current_name == "" or (managed and current_name == acknowledged.get("applied_title"))))
+    return {"create": {"title": title, "labels": labels},
+            "update": {"labels": labels, **({"name": title} if rename else {})}, "rename": rename}
+
+
 def nonempty(value):
     if not value.strip():
         raise argparse.ArgumentTypeError("a nonempty value is required")
@@ -111,7 +383,7 @@ def state_dir(args, cwd=None):
 
 
 @contextmanager
-def database(directory, write=False):
+def database(directory, write=False, presentation_args=None, agent=None):
     path = directory / "state.sqlite3"
     if not path.is_file():
         raise StateError("state is missing. Recover it with the parent before continuing")
@@ -123,6 +395,12 @@ def database(directory, write=False):
         db.execute("PRAGMA foreign_keys = ON")
         if not write:
             db.execute("PRAGMA query_only = ON")
+        if presentation_args and (presentation_args.role or presentation_args.role_name):
+            if presentation_args.command == "reserve":
+                owned(task(db, presentation_args.task), agent, presentation_args.generation)
+            elif root(db)["status"] != "accepted":
+                raise StateError("the latest root is still open. Recover it before starting another run")
+            attach_roster(db, presentation_args, project_binding(db))
         db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
         if db.execute("PRAGMA user_version").fetchone()[0] != 1:
             raise StateError("unsupported state format. Recover with the parent")
@@ -147,6 +425,12 @@ def task(db, task_id):
         result[field] = json.loads(result[field])
         if not isinstance(result[field], list):
             raise StateError("invalid task state. Recover with the parent")
+    if has_presentations(db):
+        saved = db.execute("SELECT data FROM presentations WHERE task = ?", (task_id,)).fetchone()
+        if saved:
+            result["presentation"] = json.loads(saved[0])
+            if not isinstance(result["presentation"], dict):
+                raise StateError("invalid task presentation. Recover with the parent")
     return result
 
 
@@ -241,19 +525,30 @@ def insert(db, parent, owner, outcome, scope, acceptance, next_step, dependencie
 
 def initialize(directory, args, agent):
     if directory.exists():
-        with database(directory, write=True) as db:
+        with database(directory, write=True, presentation_args=args, agent=agent) as db:
             if root(db)["status"] != "accepted":
                 raise StateError("the latest root is still open. Recover it before starting another run")
-            return insert(db, None, agent, args.goal, args.scope, args.acceptance, args.next)
+            inherited = project_binding(db)
+            row = insert(db, None, agent, args.goal, args.scope, args.acceptance, args.next)
+            return select_presentation(db, args, row, inherited)
     directory.mkdir(mode=0o700)
     (directory / ".gitignore").write_text("*\n", encoding="utf-8")
     path = directory / "state.sqlite3"
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(fd)
-    with sqlite3.connect(path) as db:
-        db.row_factory = sqlite3.Row
-        db.executescript(SCHEMA)
-        return insert(db, None, agent, args.goal, args.scope, args.acceptance, args.next)
+    try:
+        with closing(sqlite3.connect(path)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.executescript(SCHEMA)
+            attach_roster(db, args)
+            db.execute("BEGIN IMMEDIATE")
+            row = insert(db, None, agent, args.goal, args.scope, args.acceptance, args.next)
+            return select_presentation(db, args, row)
+    except Exception:
+        path.unlink()
+        (directory / ".gitignore").unlink()
+        directory.rmdir()
+        raise
 
 
 def evidence(row, args, agent):
@@ -284,8 +579,9 @@ def mutate(db, args, agent):
                 pending.extend(required["dependencies"])
                 pending.extend(item[0] for item in db.execute(
                     "SELECT id FROM tasks WHERE parent = ?", (dependency,)))
-        return insert(db, row["id"], None, args.outcome, args.scope, args.acceptance,
-                      args.next, dict.fromkeys(args.depends_on))
+        child = insert(db, row["id"], None, args.outcome, args.scope, args.acceptance,
+                       args.next, dict.fromkeys(args.depends_on))
+        return select_presentation(db, args, child, project_binding(db))
     if command == "claim":
         check_generation(row, args.generation)
         if row["status"] != "reserved" or row["owner"] is not None:
@@ -303,12 +599,25 @@ def mutate(db, args, agent):
                    if getattr(args, option, None) is not None}
         if args.evidence:
             changes["evidence"] = evidence(row, args, agent)
+        assignment = getattr(args, "assignment", None)
+        applied = getattr(args, "applied_title", None)
+        if assignment is not None or applied is not None:
+            value = row.get("presentation")
+            if value is None:
+                raise StateError("task has no presentation to update")
+            if assignment is not None:
+                value["assignment"] = display_text(assignment, "assignment", 240)
+            if applied is not None:
+                if applied != presentation_title(row, value):
+                    raise StateError("acknowledge only the exact current generated title after applying it")
+                value.update(applied_title=applied, applied_by=agent, applied_generation=row["generation"])
+            row = store_presentation(db, row, value)
         if command == "submit":
             children_closed(db, row)
             if row["blockers"].strip():
                 raise StateError("resolve recorded blockers before submitting")
             changes.update(status="submitted", next_step="Await parent acceptance of the evidence.")
-        if not changes:
+        if not changes and assignment is None and applied is None:
             raise StateError("provide progress, next step, blockers or evidence")
         return save(db, row, **changes)
     supervisor(db, row, args, agent)
@@ -435,12 +744,20 @@ def parser():
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--state-dir", help="shared private directory, otherwise ESTACK_STATE_DIR or nearest .estack")
     result.add_argument("--agent", type=nonempty, help="stable local identity when PASEO_AGENT_ID is absent")
+    result.add_argument("--project", type=nonempty, help="explicit shared project key, otherwise ESTACK_PROJECT or Git common directory")
+    result.add_argument("--roster-dir", help="private roster base, otherwise ESTACK_ROSTER_DIR or XDG_STATE_HOME/estack/projects")
     commands = result.add_subparsers(dest="command", required=True)
+    commands.add_parser("roster", help="discover project identity and reusable roles, without creating state")
+    present = commands.add_parser("present", help="render Paseo metadata without making external calls")
+    present.add_argument("task")
+    present.add_argument("--current-name", help="observed Paseo name; unknown or manual names are preserved")
     init = commands.add_parser("init", help="start a root in new state or after the previous root was accepted")
     init.add_argument("--goal", required=True, type=nonempty)
     for name in ("scope", "acceptance"):
         init.add_argument("--" + name, required=True, type=nonempty)
     init.add_argument("--next", default="Reserve bounded outcomes before dispatch.", type=nonempty)
+    init.add_argument("--emoji", type=nonempty, help="persistent project emoji, chosen only by a fresh root")
+    presentation_arguments(init)
     for name in ("show", "tree"):
         read = commands.add_parser(name, help="recover a task brief" if name == "show" else "inspect a task subtree")
         read.add_argument("task", nargs="?")
@@ -455,11 +772,14 @@ def parser():
             for field in ("outcome", "scope", "acceptance", "next"):
                 command.add_argument("--" + field, required=True, type=nonempty)
             command.add_argument("--depends-on", action="append", default=[])
+            presentation_arguments(command)
         if name in ("update", "submit"):
             command.add_argument("--progress", required=name == "submit", type=nonempty)
         if name == "update":
             command.add_argument("--next", type=nonempty)
             command.add_argument("--blockers", help="replace blockers, using an empty string to clear")
+            command.add_argument("--assignment", type=nonempty, help="replace this task's short assignment")
+            command.add_argument("--applied-title", type=nonempty, help="acknowledge the exact generated title after a successful Paseo call")
         if name in ("update", "submit", "accept"):
             command.add_argument("--evidence", action="append", default=[],
                                  required=name != "update", type=nonempty)
@@ -472,6 +792,16 @@ def parser():
     return result
 
 
+def presentation_arguments(command):
+    role = command.add_mutually_exclusive_group()
+    role.add_argument("--role", type=nonempty, help="reuse a role ID from roster")
+    role.add_argument("--role-name", type=nonempty, help="invent a role, or reuse one with the same purpose")
+    command.add_argument("--family", type=nonempty, help="root, implementation, verification, investigation, general, or a novel family")
+    command.add_argument("--purpose", type=nonempty, help="stable short responsibility used to find and reuse this role")
+    command.add_argument("--color", type=nonempty, help="fixed family color, or a supplementary circle: 🔴 🟠 🟤 ⚫")
+    command.add_argument("--assignment", type=nonempty, help="short changing task description, defaults to the outcome")
+
+
 def main():
     args = parser().parse_args()
     if args.command == "hook":
@@ -481,13 +811,19 @@ def main():
         if args.command == "reassign":
             validate_identity(args.to)
         directory = state_dir(args)
-        if args.command == "init":
+        if args.command == "roster":
+            result = discover_roster(args, directory)
+        elif args.command == "init":
             result = initialize(directory, args, identity(args))
         else:
-            with database(directory, write=args.command not in ("show", "tree")) as db:
+            agent = identity(args) if args.command not in ("show", "tree", "present") else None
+            with database(directory, write=args.command not in ("show", "tree", "present"),
+                          presentation_args=args if args.command == "reserve" else None, agent=agent) as db:
                 if args.command == "show":
                     row = task(db, args.task) if args.task else current(db, identity(args))
                     result = brief(db, row)
+                elif args.command == "present":
+                    result = presentation_plan(db, task(db, args.task), args.current_name)
                 elif args.command == "tree":
                     row = task(db, args.task) if args.task else root(db)
                     ids = db.execute("""WITH RECURSIVE subtree(id) AS (
@@ -496,12 +832,12 @@ def main():
                         SELECT id FROM subtree""", (row["id"],))
                     result = {"goal": root(db, row)["outcome"], "tasks": [task(db, item[0]) for item in ids]}
                 else:
-                    result = mutate(db, args, identity(args))
+                    result = mutate(db, args, agent)
         print(json.dumps(result, ensure_ascii=False))
         return 0
     except sqlite3.IntegrityError:
         print(json.dumps({"error": "assignment conflict. Each live owner holds one task. Recover before retrying"}), file=sys.stderr)
-    except (StateError, OSError, sqlite3.Error, ValueError) as error:
+    except (StateError, OSError, sqlite3.Error, ValueError, TypeError, KeyError) as error:
         message = str(error) if isinstance(error, StateError) else "state could not be read or written. Recover with the parent"
         print(json.dumps({"error": message}), file=sys.stderr)
     return 1
