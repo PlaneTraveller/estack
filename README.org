@@ -36,18 +36,11 @@ and return a regression test and its result.
 The root delegates all task execution, including testing. Unavailable dispatch
 leaves it blocked.
 
-To display the root's project title too, include this explicit opt-in. Otherwise
-an existing root keeps its unknown or manually chosen name and receives labels.
-
-#+begin_quote
-Use estack titles, including replacing this root session's current title.
-#+end_quote
-
 * One complete handoff
 
 Use two agent sessions in the same scratch project. The root runs the first
 and last blocks. The owner runs the middle block. Both use the trusted installed
-skill from the target project directory and the same private roster location.
+skill from the target project directory.
 =PASEO_AGENT_ID= is authoritative in Paseo. Never change it or use =--agent=
 to impersonate another owner. Outside Paseo, launch the sessions with distinct
 stable =ESTACK_AGENT_ID= values.
@@ -58,28 +51,13 @@ the child UUID to its owner.
 #+begin_src sh
 set -e
 helper="$HOME/.agents/skills/orchestrate/scripts/orchestrate.py"
-export ESTACK_PROJECT=greeting-demo
-export ESTACK_ROSTER_DIR="$PWD/.estack/roster"
-python3 -I "$helper" roster
 python3 -I "$helper" init --goal "Create a greeting" --scope "Scratch project only" \
-  --acceptance "hello.txt contains exactly hello followed by a newline" \
-  --emoji '🧵' --role-name Conductor --family root --purpose "Coordinate the goal" \
-  --assignment "Greeting"
+  --acceptance "hello.txt contains exactly hello followed by a newline"
 root=$(python3 -I "$helper" show | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["task"]["id"])')
 python3 -I "$helper" reserve "$root" --generation 1 --outcome "Write and verify the greeting" \
   --scope "Write hello.txt only" --acceptance "Exact greeting bytes verified" \
-  --next "Claim the task, write the file and check its bytes" \
-  --role-name Scribe --family implementation --purpose "Write and verify greetings" \
-  --assignment "Greeting bytes" > .estack/handoff.json
-task=$(python3 -I -c 'import json; print(json.load(open(".estack/handoff.json"))["id"])')
-python3 -I "$helper" present "$root"
-python3 -I "$helper" present "$task"
+  --next "Claim the task, write the file and check its bytes" > .estack/handoff.json
 #+end_src
-
-For an actual Paseo handoff, apply these returned presentations with the tool
-procedure below before the owner works. Shell commands alone do not create or
-rename agents. Pass the full brief, including the exported project and roster
-settings, to the owner. The name =Scribe= is an example, not a required role.
 
 The owner reads its brief, claims it, performs the work and returns real evidence.
 A failed command stops the block before success can be submitted.
@@ -87,8 +65,6 @@ A failed command stops the block before success can be submitted.
 #+begin_src sh
 set -e
 helper="$HOME/.agents/skills/orchestrate/scripts/orchestrate.py"
-export ESTACK_PROJECT=greeting-demo
-export ESTACK_ROSTER_DIR="$PWD/.estack/roster"
 task=$(python3 -I -c 'import json; print(json.load(open(".estack/handoff.json"))["id"])')
 python3 -I "$helper" show "$task"
 python3 -I "$helper" claim "$task" --generation 1
@@ -118,100 +94,6 @@ Commands return JSON. The example starts at generation 1 and claiming advances
 the child to 2. Use returned generations after ownership changes. Run any
 subcommand with =--help= for exact flags. After an accepted root, =init= starts
 the next goal in the same state while prior results remain available by UUID.
-On that run, read =roster= and select existing =--role ROLE_ID= values. Omitting
-all presentation flags preserves the original workflow without creating a roster.
-
-* Project identity and Paseo
-
-The roster persists an emoji and roles with =id=, =name=, =family=, =purpose= and
-=color=. A matching normalized purpose reuses its original ID and name across
-runs and models. Multiple owners may occupy a role. Owners can invent useful
-descendant roles under root oversight. Use =update --assignment= for changing
-focus rather than renaming the stable role.
-
-| Family | Color |
-|--------+-------|
-| root | 🟣 |
-| implementation | 🔵 |
-| verification | 🟢 |
-| investigation | 🟡 |
-| general | ⚪ |
-
-Only the true root can use the root family. Novel families may choose =--color=
-from 🔴 🟠 🟤 ⚫. These supplementary colors are optional. Names, titles and
-labels never confer authority. For example, =🧵 🟢 Skeptic · Database integrity=
-combines the project emoji, responsibility color, stable role and short assignment.
-
-By default, project identity comes from the canonical Git common directory,
-shared by worktrees, or the canonical current directory outside Git. Set global
-=--project KEY= or =ESTACK_PROJECT= for a non-Git, umbrella or separately located
-project that should share one identity. Reuse that explicit key on future runs.
-Rosters live privately under =$XDG_STATE_HOME/estack/projects=, falling back to
-=~/.local/state/estack/projects=. They are separate from per-run task state.
-If that location is unwritable, choose one private writable =--roster-dir BASE=
-or =ESTACK_ROSTER_DIR= from the start and pass it to every participant and worktree.
-An omitted or conflicting base cannot reopen a custom roster. Across hosts,
-the same key alone is insufficient without access to the same roster storage.
-=roster= is read-only and works before =init=. Only a fresh root selects a new
-emoji. Existing projects reuse it. Keep roster databases out of commits.
-
-The agent applies presentation through real Paseo tools. First read the available
-Paseo skill and discover hosts, profiles and provider settings. Keep each
-=serverId= with its =agentId=. The installed tool contract uses =title= on creation
-and =name= on update.
-
-1. Reserve a child with its role and assignment, then run =present TASK=. Pass
-   =create.title= and =create.labels= directly to =create_agent=, together with
-   the discovered =provider=, any =settings=, destination =workspaceId= and
-   =serverId=, full =initialPrompt= and =notifyOnFinish: true=.
-2. Record the returned IDs and successful creation in =update=. After claiming,
-   the child calls =get_agent_status= on its own server and checks =snapshot.title=
-   against the successfully created title. While it still matches, record
-   =update TASK --generation N --applied-title TITLE=. This acknowledges a real
-   tool result. Rendering a title alone is not evidence it was applied.
-3. For an already running root or owner, obtain fresh =snapshot.title= and run
-   =present TASK --current-name TEXT=. Pass =update.labels= and, only if emitted,
-   =update.name= to =update_agent= with =agentId=. A null title means empty text.
-   =update_agent= has no =serverId=. A remote owner applies it on its own daemon.
-   Update only the five returned =estack.project=, =estack.role=, =estack.family=,
-   =estack.run= and =estack.task= labels, preserving unrelated labels. Project IDs
-   are opaque and role/run/task IDs are UUIDs. Do not substitute display names.
-4. Following a successful title write, check status again, then acknowledge the
-   matching title with =--applied-title=. The helper stores =applied_title=,
-   =applied_by= and =applied_generation= for the current owner. It proposes
-   automatic renaming only when the observed title is empty or equals that
-   owner's previous applied title.
-   The acknowledgment must match the task's generation. Older acknowledgments
-   without a generation are unknown.
-   An already matching title needs no rename. A different/manual title stays
-   unchanged while labels are still updated. Recheck if the status changes.
-
-For a root whose existing title has unknown provenance, the opt-in phrase above
-authorizes using the returned =create.title= as =update_agent.name= once. Verify
-the write and acknowledge it just as above. Paseo exposes no reliable title
-provenance signal, so do not infer permission from an apparent first-prompt title.
-Later manual edits remain protected. After reassignment, a previous owner's
-acknowledgment does not authorize renaming the new owner's session.
-
-A new root at generation 1 without a local acknowledgment may reuse the immediately
-preceding root's managed title in the same task database. That previous root must
-be accepted, belong to the same project and owner, and have an acknowledgment
-matching its owner and generation. The current Paseo title must still equal that
-acknowledged title. Intervening runs are never skipped. =present= only proposes
-the rename, without copying acknowledgment. After a successful write, the new
-root acknowledges its own title. Transfers away and back cannot revive stale
-acknowledgment. Within one task, =update --assignment= uses the same ownership
-and generation safeguards.
-
-=present= is read-only and emits ={create, update, rename}=. It renders titles
-within Paseo's 60 UTF-16 code units, including emoji. Use the result intact and
-never prepend it to an old title. Role names allow 24 units, purposes 160
-characters and assignments 240. Keep assignments short for readable titles.
-=update --assignment= and =--applied-title= do not advance the task generation.
-For a task with no =presentation=, skip =present= and keep the old workflow.
-If Paseo is unavailable, record pending presentation and apply it after recovery.
-Do not claim successful dispatch or title updates. A root without any dispatch
-harness remains blocked. The Python helper never calls Paseo itself.
 
 * State and recovery
 
